@@ -5,6 +5,7 @@
 | `contracts/` | Shared formats (Story 0): config, event/dataset/model contracts, sample files |
 | `data/` | Runs on the Ubuntu VM: canaries, monitor, normal + attack scripts, dataset builder (Stories 2–6) |
 | `model/` | Training + evaluation (Stories 7–8). Runs anywhere with Python 3.12. |
+| `deploy/` | Live detector service, held-out attack, live validation (Stories 9–11). See `deploy/README.md`. |
 | `training data/` | First dataset (`canarylotp.csv`, collected with the old monitor — see below) |
 
 ## On the VM (Ubuntu 24.04): collect data

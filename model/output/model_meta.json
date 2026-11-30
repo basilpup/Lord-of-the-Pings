@@ -18,7 +18,7 @@
     "max_entropy",
     "n_unique_processes"
   ],
-  "threshold": 0.9827,
+  "threshold": 0.9,
   "canary_override": true,
   "window_seconds": 1.0,
   "step_seconds": 0.25,
@@ -76,5 +76,7 @@
     "p50_ms": 18.023,
     "p99_ms": 26.598,
     "max_ms": 32.978
-  }
+  },
+  "threshold_original": 0.9827,
+  "threshold_note": "Lowered from 0.9827 to 0.90 on 2026-11-29 to prioritise recall (training cross-validation: ~93% attack windows caught, ~0.7% normal flagged). Chosen after the first live test."
 }

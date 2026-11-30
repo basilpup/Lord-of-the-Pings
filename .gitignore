@@ -6,3 +6,6 @@ data/lab-watch/
 # IntelliJ
 .idea/workspace.xml
 .idea/shelf/
+data/logs/
+deploy/results/live_*.jsonl
+deploy/results/live_windows.csv
