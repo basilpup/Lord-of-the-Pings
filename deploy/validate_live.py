@@ -6,7 +6,8 @@ then compares the service's alerts with the run manifest and reports
 
   - the live confusion matrix (per window) and recall / false-positive rate,
   - per run: was it detected, and how long after it started,
-  - pipeline latency: newest event in the window -> alert written (target < 500 ms),
+  - time to detect: attack start -> first alert (target < 500 ms),
+  - pipeline delay: window complete (or canary event) -> alert written,
   - model inference time.
 
 Before starting, in two other terminals (or use deploy/install_service.sh):
@@ -203,8 +204,7 @@ def evaluate(cfg, since, until, out_dir):
     attack = [r for r in runs if r["label"] == 1]
     normal = [r for r in runs if r["label"] == 0]
     ttd = [r["time_to_detect_s"] for r in attack if r["alerted"] and r["time_to_detect_s"] != ""]
-    delays = [a["delay_ms"] for r in attack for a in per_run[r["run_id"]]["alerts"]
-              if a.get("delay_ms") is not None]
+    delays = [a["delay_ms"] for a in alerts if a.get("delay_ms") is not None]
     result = {
         "test_window": {"since": since, "until": until},
         "events": len(events), "windows": len(windows),
@@ -220,9 +220,7 @@ def evaluate(cfg, since, until, out_dir):
             "time_to_detect_max_s": round(max(ttd), 3) if ttd else None,
             "detected_within_500ms_of_start": sum(t <= TARGET_MS / 1000 for t in ttd),
         },
-        "event_to_alert_ms": spread(delays),
-        "event_to_alert_within_500ms": (round(sum(d <= TARGET_MS for d in delays) / len(delays), 4)
-                                        if delays else None),
+        "pipeline_delay_ms": spread(delays),
         "inference_ms": spread([a["inference_ms"] for a in alerts]),
         "alerts_outside_any_run": len(outside),
         "post_hoc_threshold_sweep": threshold_sweep(windows),
@@ -281,11 +279,12 @@ def report(result, runs, out_dir):
     print(f"attack runs detected: {r['attack_runs_detected']}/{r['attack_runs']}   "
           f"normal runs with a false alarm: {r['normal_runs_with_false_alarm']}/{r['normal_runs']}")
     print(f"time from attack start to first alert: median {r['time_to_detect_median_s']} s, "
-          f"max {r['time_to_detect_max_s']} s")
-    d = result["event_to_alert_ms"]
+          f"max {r['time_to_detect_max_s']} s; {r['detected_within_500ms_of_start']} of "
+          f"{r['attack_runs_detected']} detected runs within {TARGET_MS:.0f} ms")
+    d = result["pipeline_delay_ms"]
     if d:
-        print(f"event -> alert latency: p50 {d['p50']} ms, p95 {d['p95']} ms, max {d['max']} ms "
-              f"({result['event_to_alert_within_500ms']:.0%} within {TARGET_MS:.0f} ms)")
+        print(f"pipeline delay (window complete -> alert written): p50 {d['p50']} ms, "
+              f"p95 {d['p95']} ms, max {d['max']} ms")
     print(f"alerts outside any labelled run (e.g. attack setup): {result['alerts_outside_any_run']}")
     if result["post_hoc_threshold_sweep"]:
         print("\npost-hoc threshold sweep (offline re-scoring of these windows; not the live result):")

@@ -6,8 +6,10 @@ model and writes an alert line to config["alerts_path"] when a window looks
 like an attack.
 
 A window alerts when
-  - the model score is >= the threshold in model_meta.json, or
-  - a canary file was touched (only if model_meta.json has "canary_override": true).
+  - the window is complete and its model score is >= the threshold in
+    model_meta.json (the model only ever sees complete windows, as in training), or
+  - a canary file was touched (canary trip rule; only if model_meta.json has
+    "canary_override": true). This fires at once, without waiting for the window.
 
 Features come from data/features.py, the same code that built the training
 set, so live features cannot drift from training features.
@@ -39,6 +41,7 @@ from features import extract_features, format_ts, parse_ts, windows_for  # noqa:
 DEFAULT_MODEL_DIR = REPO / "model" / "output"
 KEEP_SECONDS = 5.0        # how long events stay in memory (late lines can still join a window)
 INCIDENT_GAP_SECONDS = 10.0   # alerts closer together than this are one incident
+GRACE_SECONDS = 0.2           # a quiet window is complete this long after its end
 
 
 def iso(seconds):
@@ -62,7 +65,15 @@ def load_model(model_dir):
 
 
 class Detector:
-    """Scores windows. No file or clock access, so live and replay share it."""
+    """Scores windows. No file or clock access of its own, so live and replay share it.
+
+    The model only scores COMPLETE windows, exactly like the training data.
+    (The first version re-scored windows while they were still filling up;
+    half-filled windows look like nothing the model was trained on and caused
+    most of the false alarms in the first VM test.) A window is complete when
+    an event after its end has arrived, or GRACE_SECONDS after its end.
+    The canary trip rule does not wait: a canary event alerts at once.
+    """
 
     def __init__(self, model, meta, window_seconds, step_seconds):
         import pandas as pd
@@ -74,7 +85,9 @@ class Detector:
         self.window = window_seconds
         self.step = step_seconds
         self.buffer = []          # recent events
-        self.alerted = set()      # window starts that already alerted
+        self.pending = set()      # window starts waiting to be complete
+        self.done = set()         # window starts already scored (or alerted)
+        self.watermark = 0.0      # newest event time seen
         self.events_seen = 0
         self.windows_scored = 0
         self.alerts = 0
@@ -86,24 +99,43 @@ class Detector:
         frame = self._pd.DataFrame(feature_rows, columns=self.columns)
         return self.model.predict_proba(frame)[:, 1]
 
-    def process(self, new_events, now=None):
-        """Add new events; return an alert dict for every window that newly alerts.
+    def _trim(self):
+        """Forget old events, only after every window that needs them was scored."""
+        oldest_needed = min(self.pending, default=self.watermark)
+        keep_from = min(self.watermark - KEEP_SECONDS, oldest_needed)
+        self.buffer = [e for e in self.buffer if parse_ts(e["ts"]) >= keep_from]
+        self.done = {st for st in self.done if st >= self.watermark - 60}
 
-        Every window that contains a new event is (re)scored, so a window can
-        alert before it is complete. `now` is the wall-clock time (None in replay).
+    def process(self, new_events, now=None, flush=False):
+        """Add new events (may be empty); return an alert dict for every window that alerts.
+
+        Call it regularly even with no new events, so quiet windows still complete.
+        `now` is the wall-clock time (None in replay); `flush` scores everything left.
         """
-        if not new_events:
-            return []
-        self.events_seen += len(new_events)
-        self.buffer.extend(new_events)
-        newest = max(parse_ts(e["ts"]) for e in self.buffer)
-        self.buffer = [e for e in self.buffer if parse_ts(e["ts"]) >= newest - KEEP_SECONDS]
-        self.alerted = {s for s in self.alerted if s >= newest - 60}
+        canary_starts = set()
+        if new_events:
+            self.events_seen += len(new_events)
+            self.buffer.extend(new_events)
+            self.watermark = max(self.watermark, max(parse_ts(e["ts"]) for e in new_events))
+            touched = set(windows_for(new_events, self.window, self.step))
+            self.pending |= touched - self.done
+            if self.canary_rule:
+                canaries = [e for e in new_events if e.get("is_canary")]
+                canary_starts = set(windows_for(canaries, self.window, self.step)) - self.done
 
-        touched = set(windows_for(new_events, self.window, self.step))
-        todo = [(start, evs) for start, evs in windows_for(self.buffer, self.window, self.step).items()
-                if start in touched and start not in self.alerted]
+        ready = {st for st in self.pending
+                 if flush or st + self.window <= self.watermark
+                 or (now is not None and now >= st + self.window + GRACE_SECONDS)}
+        todo = sorted(ready | (canary_starts & self.pending))
         if not todo:
+            self._trim()
+            return []
+        windows = windows_for(self.buffer, self.window, self.step)
+        todo = [(st, windows[st]) for st in todo if st in windows]
+        self.pending -= ready
+        self.done |= ready
+        if not todo:
+            self._trim()
             return []
         feats = [extract_features(evs, self.window) for _, evs in todo]
         t0 = time.perf_counter()
@@ -112,12 +144,15 @@ class Detector:
         self.windows_scored += len(todo)
 
         alerts = []
+        self._trim()
         for (start, evs), f, s in zip(todo, feats, scores):
-            by_model = s >= self.threshold
+            complete = start in ready
+            by_model = complete and s >= self.threshold
             by_canary = self.canary_rule and f["n_canary_touched"] > 0
             if not (by_model or by_canary):
                 continue
-            self.alerted.add(start)
+            self.pending.discard(start)
+            self.done.add(start)
             new_incident = (self.last_alert_window is None
                             or start - self.last_alert_window > INCIDENT_GAP_SECONDS)
             if new_incident:
@@ -125,6 +160,9 @@ class Detector:
             self.last_alert_window = max(start, self.last_alert_window or start)
             self.alerts += 1
             last_event = max(parse_ts(e["ts"]) for e in evs)
+            # delay: from the moment the alert became possible (window closed, or
+            # the canary event) to the alert being written
+            ready_at = start + self.window if complete else last_event
             procs = sorted({f"{e.get('process_name')}:{e['pid']}" for e in evs if e.get("pid") is not None})
             alerts.append({
                 "ts": iso(now) if now is not None else None,
@@ -132,11 +170,11 @@ class Detector:
                 "score": round(float(s), 4),
                 "threshold": self.threshold,
                 "reason": "+".join(n for n, hit in (("model", by_model), ("canary", by_canary)) if hit),
+                "complete_window": complete,
                 "incident": self.incident,
                 "new_incident": new_incident,
                 "last_event_ts": format_ts(last_event),
-                # time from the newest event in the window reaching disk-time to this alert
-                "delay_ms": round((now - last_event) * 1000.0, 1) if now is not None else None,
+                "delay_ms": round(max(0.0, now - ready_at) * 1000.0, 1) if now is not None else None,
                 "inference_ms": round(inference_ms, 2),
                 "processes": procs,
                 "canaries": sorted({e["path"] for e in evs if e.get("is_canary")}),
@@ -287,6 +325,8 @@ def replay(args, config, detector):
             key = k
             batch.append(e)
         flush()
+        for alert in detector.process([], flush=True):
+            out.write(json.dumps(alert) + "\n")
     print(f"[detector] replayed {detector.events_seen} events: {detector.alerts} alerting windows "
           f"in {detector.incident} incidents -> {out_path}")
 

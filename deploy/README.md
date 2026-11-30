@@ -19,11 +19,13 @@ data/.venv/bin/python deploy/detector_service.py     # terminal 2
 
 or as background services: `bash deploy/install_service.sh` (remove with `--remove`).
 
-A window alerts when the model score is at or above the threshold in `model_meta.json`,
-or when a canary file is touched (`canary_override`). Each alerting window is one line in
+The model scores each window once, when it is complete (an event after its end has
+arrived, or 0.2 s after its end), exactly like the training windows. A window alerts when
+its score is at or above the threshold in `model_meta.json`, or at once when a canary file
+is touched (canary trip rule, `canary_override`). Each alerting window is one line in
 `alerts_path` (`data/logs/alerts.jsonl`): time, window, score, reason (`model`, `canary`
-or both), the processes and files involved, the features, and two timings:
-`delay_ms` (newest event in the window to alert written) and `inference_ms`.
+or both), the processes and files involved, the features, `delay_ms` (window complete, or
+canary event, to alert written) and `inference_ms`.
 
 Alerts less than 10 s apart are one incident. Once per incident the service can
 send a desktop notification (`--notify`) and run a command (`--on-alert CMD`, alert JSON on
@@ -64,7 +66,7 @@ Output in `deploy/results/`:
 
 | File | What |
 |---|---|
-| `live_results.json` | Confusion matrix, recall, false-positive rate, runs detected, latency |
+| `live_results.json` | Confusion matrix, recall, false-positive rate, runs detected, time to detect, pipeline delay |
 | `live_confusion_matrix.png` | The matrix as an image |
 | `live_runs.csv` | One row per run: detected or not, seconds to first alert |
 | `live_windows.csv` | One row per window: features, label, alerted |
@@ -76,3 +78,12 @@ are comparable with `model_meta.json`. The result also has a post-hoc threshold 
 picking a threshold from it and quoting that row would be tuning on the test set.
 
 `--report-only --since <UTC time>` rebuilds the report from logs without running anything.
+
+## Fixes after the first VM test (Nov 29)
+
+- **Monitor fell behind (up to 41 s).** The process lookup re-ran `ausearch` over the last
+  ten minutes of audit records, which got slower as the test went on. It now follows
+  `/var/log/audit/audit.log` and reads only new lines (`audit_reader.AuditTail`).
+- **False alarms from half-filled windows.** The detector re-scored windows while they were
+  still filling up. It now scores complete windows only; replaying the training log gives
+  exactly the same alerts as offline scoring.

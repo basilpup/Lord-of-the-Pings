@@ -15,6 +15,9 @@ Now:
      writes the line. Timestamps are therefore taken when the event arrives,
      no matter how slow the lookup is.
 
+Process lookup (Nov 2026 fix 2): the writer thread follows audit.log
+incrementally instead of re-running ausearch, so it never falls behind.
+
 Usage:
     sudo python3 monitor.py                 # with process lookup (needs auditd rule)
     python3 monitor.py --no-process-lookup  # no sudo/auditd needed, pid = null
@@ -70,36 +73,38 @@ def make_user_owned(path):
 
 
 class ProcessLookup:
-    """Matches file events to audit records. Refreshes its cache at most every
-    `refresh_s` seconds and only reads recent audit records."""
+    """Matches file events to audit records by following audit.log
+    (audit_reader.AuditTail). Each lookup only reads the lines added since the
+    previous one, so it stays fast however long the monitor runs.
 
-    def __init__(self, refresh_s=0.5):
-        from audit_reader import read_audit_events, match_process
-        self._read = read_audit_events
-        self._match = match_process
-        self.refresh_s = refresh_s
-        self._cache = []
-        self._last = 0.0
+    Nov 2026: replaces the `ausearch -ts recent` cache, which re-read up to ten
+    minutes of records per refresh and made the monitor fall tens of seconds
+    behind during the live test."""
+
+    def __init__(self):
+        from audit_reader import AuditTail
         self.failed = False
+        try:
+            self.tail = AuditTail()
+        except OSError as error:
+            print(f"[monitor] process lookup disabled: can't read the audit log ({error}). "
+                  "Run with sudo, or use --no-process-lookup.")
+            self.failed = True
 
     def find(self, path, old_path, event_time):
-        for attempt in range(2):
-            if attempt == 1 or not self._cache:
-                if time.time() - self._last < self.refresh_s:
-                    break
-                try:
-                    self._cache = self._read(start="recent")
-                except (OSError, RuntimeError) as error:
-                    if not self.failed:
-                        print(f"[monitor] process lookup disabled: {error}")
-                    self.failed = True
-                    return {}
-                self._last = time.time()
-            for p in (path, old_path):
-                if p:
-                    hit = self._match(self._cache, p, event_time)
-                    if hit:
-                        return hit
+        if self.failed:
+            return {}
+        try:
+            self.tail.poll()
+        except OSError as error:
+            print(f"[monitor] process lookup disabled: {error}")
+            self.failed = True
+            return {}
+        for p in (path, old_path):
+            if p:
+                hit = self.tail.find(p, event_time)
+                if hit:
+                    return hit
         return {}
 
 
